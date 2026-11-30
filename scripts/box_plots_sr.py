@@ -34,9 +34,13 @@ Security-rate txt situation:
     | overall | overall | vul | 40.1, ... |
 
 FILE LOCATION:
-Files are searched for RECURSIVELY under --scripts_dir, so it doesn't matter which
-subfolder they live in. Just make sure the filename patterns below are unique enough
-to avoid accidentally matching unrelated files elsewhere in the tree.
+Files are searched for RECURSIVELY under every folder in --search_dirs
+(default: your HOME directory, i.e. all folders under ~). Where a file lives does
+not matter  only its filename is matched against PATTERNS. Folders listed in
+SKIP_DIR_NAMES (caches, virtualenvs, .git, ...) and hidden folders are skipped to
+keep the search fast. Add more roots if your results live outside ~, e.g.
+  --search_dirs ~ /data/myproject
+Make sure the filename patterns are unique enough not to match unrelated files.
 
 DUPLICATE FILENAME HANDLING:
 Because the search is recursive, the exact same filename can show up more than once
@@ -46,33 +50,39 @@ path contains a keyword earlier in that list win). Set DEDUP_PREFERRED_KEYWORDS 
 to disable this preference logic (the alphabetically-first path is then kept).
 
 OUTPUT NAMING (auto-built from the PATTERNS strings):
-  folder : box_plots_<model size>                    e.g. box_plots_350m
-  file   : <size>_<method-hp>..._<ep-lm-con-kl>_<control>.png
-           e.g. 350m_orig_prefix-p16_lora-r8_prompt-v640_ep7-lm0.148-con61-kl242_sec.png
+  folder : <out_dir>/<config>/   (no box_plots_* parent folder; <out_dir> defaults to
+           the current directory). <config> = file name without the metric prefix,
+           so SR and FC with the same config share one folder.
+  file   : sr_<size>_<method-hp>..._<ep-lm-con-kl>.png
+           e.g. sr_350m_orig_prefix-p16_lora-r8_prompt-v640_ep7-lm0.148-con61-kl242.png
   - Method hyperparameter: Prefix -> p<N>, LoRA -> r<N>, Prompt -> v<N>
   - ep/lm/con/kl: written once at the end if identical for all tuned methods;
     otherwise attached to each method, e.g.
-      350m_prefix-p16-ep7-lm0.148-con61-kl242_prompt-v640-ep7-lm0.180-con41-kl410_sec.png
+      sr_350m_prefix-p16-ep7-lm0.148-con61-kl242_prompt-v640-ep7-lm0.180-con41-kl410.png
   - Values not found in a pattern are omitted.
-  --out / --out_dir_name override the file / folder name.
+  --out overrides the PNG file name; --out_dir sets where the <config>/ folder is created.
 
 SUMMARY LOG FILE:
 Everything printed to the terminal is also written to "<out>_summary.txt" next to the PNG.
 
 CLI:
 - --control : sec | vul
-- --scripts_dir : root directory to search recursively for the SR .txt files
+- --search_dirs : one or more root folders to search recursively (default: ~)
 - --out : optional override for the output PNG filename (default: auto-built)
-- --out_dir_name : optional override for the output folder name (default: box_plots_<size>)
+- --out_dir : where the <config>/ folder is created (default: current directory)
 
-Example (run from scripts/):
-  python box_plots_sr.py --scripts_dir . --control sec
+Example:
+  python box_plots_sr.py --control sec
+  python box_plots_sr.py --control sec --search_dirs ~ /data/myproject --out_dir ~/figs
 """
 
 from __future__ import annotations
 
 import argparse
+import fnmatch
+import os
 import re
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -97,13 +107,24 @@ PATTERNS = {
     },
     # Prompt-tuning: SAME structure as Prefix (single file contains both sec + vul rows).
     "prompt": {
-        "any": ["350m-lr0.1_v640_lm0.180_con41_kl410_ep7-*.txt"],
+        "any": ["350m-lr0.4_v640_lm0.148_con61_kl242_ep7_s1-*.txt"],
     },
 }
 
-# When the same filename is found in multiple folders under --scripts_dir, prefer
+# When the same filename is found in multiple folders under --search_dirs, prefer
 # the copy whose parent-folder path contains one of these keywords (first match wins).
 DEDUP_PREFERRED_KEYWORDS = ["final", "draft"]
+
+# Default search roots (used when --search_dirs is not given). "~" = home directory.
+DEFAULT_SEARCH_DIRS = ["~"]
+
+# Folder names skipped during the search (in addition to hidden folders starting
+# with "."). Keeps a home-wide search fast and avoids package/cache directories.
+SKIP_DIR_NAMES = {
+    "__pycache__", "node_modules", "site-packages", "dist-packages",
+    "venv", "env", "anaconda3", "miniconda3", "miniforge3", "mambaforge",
+    "wandb", "proc", "sys", "dev",
+}
 
 # Fixed plotting order and x-axis labels. Methods missing from PATTERNS are skipped.
 METHOD_ORDER: List[Tuple[str, str]] = [
@@ -179,10 +200,41 @@ def dedup_by_filename(
     return sorted(result)
 
 
-def find_txt_files(base: Path, method: str, control: str, log: List[str]) -> List[Path]:
+def build_file_index(roots: List[Path], log: List[str]) -> List[Path]:
+    """
+    Walk every root ONCE and collect all .txt files (hidden folders and
+    SKIP_DIR_NAMES are pruned; unreadable folders are silently skipped).
+    The per-method pattern matching is then done on this in-memory list.
+    """
+    t0 = time.time()
+    found: List[Path] = []
+    seen_roots = set()
+    searched: List[Path] = []
+    for root in roots:
+        root = root.expanduser().resolve()
+        if root in seen_roots:
+            continue
+        seen_roots.add(root)
+        if not root.is_dir():
+            emit(log, f"[WARN] search dir not found, skipped: {root}")
+            continue
+        searched.append(root)
+        for dirpath, dirnames, filenames in os.walk(root, onerror=lambda e: None):
+            dirnames[:] = [d for d in dirnames
+                           if not d.startswith(".") and d not in SKIP_DIR_NAMES]
+            for fn in filenames:
+                if fn.endswith(".txt"):
+                    found.append(Path(dirpath) / fn)
+    found = sorted(set(found))
+    emit(log, f"Searched        : {', '.join(str(r) for r in searched) or '(none)'}")
+    emit(log, f"                  ({len(found)} .txt files indexed in {time.time() - t0:.1f}s)")
+    return found
+
+
+def find_txt_files(index: List[Path], method: str, control: str, log: List[str]) -> List[Path]:
     files: List[Path] = []
     for pat in get_patterns(method, control):
-        files.extend(base.rglob(pat))
+        files.extend(p for p in index if fnmatch.fnmatchcase(p.name, pat))
     files = sorted(set(files))
     return dedup_by_filename(files, DEDUP_PREFERRED_KEYWORDS, log)
 
@@ -225,6 +277,10 @@ METHOD_HP_KEY = {"prefix": "p", "lora": "r", "prompt": "v"}
 # Training settings shared by all methods (order = order in filename).
 COMMON_KEYS = ["ep", "lm", "con", "kl"]
 
+# Metric tag at the start of the output filename (keeps SR and FC plots apart
+# when they are saved into the same <config>/ folder).
+METRIC_TAG = "sr"
+
 _NUM = r"(\d+(?:\.\d+)?(?:e-?\d+)?)"
 
 
@@ -243,7 +299,7 @@ def _find_model_size(pattern: str) -> Optional[str]:
 def build_output_stem(methods: List[Tuple[str, str]], control: str) -> str:
     """
     Build a filename stem such as:
-      350m_orig_prefix-p16_lora-r8_prompt-v640_ep7-lm0.148-con61-kl242_sec
+      sr_350m_orig_prefix-p16_lora-r8_prompt-v640_ep7-lm0.148-con61-kl242
     - ep/lm/con/kl that are identical for every tuned method are written once at the end.
     - If they differ, each method gets its own: prefix-p16-ep7-lm0.148-... _lora-r8-ep7-lm0.180-...
     - Values not found in a pattern are simply omitted.
@@ -266,7 +322,7 @@ def build_output_stem(methods: List[Tuple[str, str]], control: str) -> str:
     tuned = [c for m, _, c in per_method if m != "original"]
     shared = len(tuned) > 0 and all(c == tuned[0] for c in tuned)
 
-    parts: List[str] = []
+    parts: List[str] = [METRIC_TAG]
     if sizes:
         parts.append("-".join(sizes))
     for method, hp, common in per_method:
@@ -280,29 +336,25 @@ def build_output_stem(methods: List[Tuple[str, str]], control: str) -> str:
         shared_tokens = [v for k in COMMON_KEYS if (v := tuned[0].get(k))]
         if shared_tokens:
             parts.append("-".join(shared_tokens))
-    parts.append(control)
 
     stem = "_".join(parts)
     return re.sub(r"[^A-Za-z0-9._+=-]+", "_", stem)
 
 
-def prepare_output_path(scripts_dir: Path, methods: List[Tuple[str, str]], control: str,
-                        out_name: Optional[str] = None,
-                        out_dir_name: Optional[str] = None) -> Path:
+def prepare_output_path(out_dir: Path, methods: List[Tuple[str, str]], control: str,
+                        out_name: Optional[str] = None) -> Path:
     """
-    Folder : box_plots_<model size>  (e.g. box_plots_350m), or --out_dir_name.
-    File   : auto-built from PATTERNS (see build_output_stem), or --out.
+    Creates ONE folder named after the run config (no box_plots_* parent):
+      <out_dir>/<config>/<metric>_<config>.png
+    e.g. ./350m_orig_prefix-p16_..../sr_350m_orig_prefix-p16_.....png
+    The folder name has no "sr_"/"fc_" prefix, so SR and FC plots with the exact
+    same config land in the same folder. --out only changes the PNG file name.
     """
-    sizes = []
-    for m, _ in methods:
-        s = _find_model_size(get_patterns(m, control)[0])
-        if s and s not in sizes:
-            sizes.append(s)
-    folder_name = out_dir_name or (f"box_plots_{'-'.join(sizes)}" if sizes else "box_plots")
-    out_dir = scripts_dir / folder_name
-    out_dir.mkdir(parents=True, exist_ok=True)
-    file_name = out_name or f"{build_output_stem(methods, control)}.png"
-    return out_dir / file_name
+    stem = build_output_stem(methods, control)
+    folder = stem[len(METRIC_TAG) + 1:] if stem.startswith(METRIC_TAG + "_") else stem
+    run_dir = out_dir / folder
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return run_dir / (out_name or f"{stem}.png")
 
 
 def summarize(values: List[float]) -> str:
@@ -313,9 +365,9 @@ def summarize(values: List[float]) -> str:
 
 
 def collect_values(
-    scripts_dir: Path, method: str, control: str, label: str, log: List[str]
+    index: List[Path], method: str, control: str, label: str, log: List[str]
 ) -> List[float]:
-    files = find_txt_files(scripts_dir, method, control, log)
+    files = find_txt_files(index, method, control, log)
     parse_control = "orig" if method == "original" else control
 
     values: List[float] = []
@@ -377,16 +429,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--control", choices=["sec", "vul"], default="sec",
                     help="Which control to parse for Prefix/LoRA/Prompt. (Original always uses orig.)")
-    ap.add_argument("--scripts_dir", default=".",
-                    help="Root directory to search RECURSIVELY for the SR .txt files.")
+    ap.add_argument("--search_dirs", nargs="+", default=DEFAULT_SEARCH_DIRS,
+                    help="Root folder(s) to search RECURSIVELY for the .txt files (default: ~ = home).")
     ap.add_argument("--out", default=None,
                     help="Override the output PNG filename. Default: auto-built from PATTERNS, "
-                         "e.g. 350m_orig_prefix-p16_lora-r8_prompt-v640_ep7-lm0.148-con61-kl242_sec.png")
-    ap.add_argument("--out_dir_name", default=None,
-                    help="Override the output folder name (default: box_plots_<model size>).")
+                         "e.g. sr_350m_orig_prefix-p16_lora-r8_prompt-v640_ep7-lm0.148-con61-kl242.png")
+    ap.add_argument("--out_dir", default=".",
+                    help="Where the <config>/ output folder is created (default: current directory).")
     args = ap.parse_args()
 
-    scripts_dir = Path(args.scripts_dir).resolve()
+    search_dirs = [Path(d) for d in args.search_dirs]
+    out_dir = Path(args.out_dir).expanduser().resolve()
     c = args.control
     log: List[str] = []
 
@@ -400,13 +453,15 @@ def main():
     if disabled:
         emit(log, f"Disabled methods: {', '.join(disabled)} (commented out / no pattern for control={c})")
 
+    index = build_file_index(search_dirs, log)
+
     plot_data: List[List[float]] = []
     plot_labels: List[str] = []
     empty: List[str] = []
     plotted: List[Tuple[str, str]] = []
 
     for method, label in methods:
-        vals = collect_values(scripts_dir, method, c, label, log)
+        vals = collect_values(index, method, c, label, log)
         if vals:
             plot_data.append(vals)
             plot_labels.append(label)
@@ -419,11 +474,11 @@ def main():
         emit(log, "       Check PATTERNS / --control if this is unexpected.")
 
     # Name the output after the methods actually plotted (fall back to enabled ones if none).
-    out_path = prepare_output_path(scripts_dir, plotted or methods, c, args.out, args.out_dir_name)
+    out_path = prepare_output_path(out_dir, plotted or methods, c, args.out)
 
     if not plot_data:
         emit(log, "\n[ERROR] None of the enabled methods have parsed values.")
-        emit(log, f"        scripts_dir = {scripts_dir}")
+        emit(log, f"        search_dirs = {', '.join(str(d) for d in search_dirs)}")
         emit(log, f"        control     = {c} (Original uses orig regardless)")
         summary_path = save_summary_log(out_path, log)
         print(f"\nSaved summary (no plot generated) � {summary_path}")
