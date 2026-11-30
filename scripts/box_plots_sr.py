@@ -2,13 +2,24 @@
 """
 box_plots_sr.py
 
-Make 3 box plots of OVERALL SECURITY RATE (SR):
-  1) Original  (control=orig)  from original LM txts
-  2) Prefix    (control=sec/vul) from prefix txts
-  3) LoRA      (control=sec/vul) from lora txts
+Make box plots of OVERALL SECURITY RATE (SR):
+  1) Original  (control=orig)        from original LM txts
+  2) Prefix    (control=sec/vul)     from prefix txts (single file has BOTH sec+vul rows)
+  3) LoRA      (control=sec/vul)     from lora txts (files split by control)
+  4) Prompt    (control=sec/vul)     from prompt-tuning txts (single file has BOTH sec+vul rows,
+                                       same structure as Prefix)
 
-X-axis labels are exactly:
-  "Original", "Prefix", "LoRA"
+X-axis labels are taken from (in this fixed order):
+  "Original", "Prefix", "LoRA", "Prompt"
+
+ENABLING / DISABLING METHODS:
+  Any method can be turned off by COMMENTING OUT its entry in PATTERNS below
+  (or by giving it an empty list). Only the methods that remain enabled are
+  searched and plotted. e.g. comment out "original", "lora" and "prompt" and
+  you get a single-box plot of Prefix only.
+  - An enabled method that matches no files (or no parsable rows) is skipped
+    with a [WARN], and the remaining methods are still plotted.
+  - The run only fails if NO method has any values.
 
 Security-rate txt situation:
 - Original LM: files like 6b-lm-1.txt ... 6b-lm-10.txt contain "orig" control:
@@ -17,14 +28,45 @@ Security-rate txt situation:
     e.g., 6b-ep7-lr0.01_p8_lm0.180_con41_kl410-1.txt
 - LoRA: files are split by control
     e.g., 6b-ep7-...-sec-1.txt, 6b-ep7-...-vul-1.txt
+- Prompt: one txt file contains BOTH sec + vul rows, SAME structure as Prefix
+    e.g., 350m-lr0.1_v640_lm0.180_con41_kl410_ep7-*.txt
+    | overall | overall | sec | 74.9, ... |
+    | overall | overall | vul | 40.1, ... |
+
+FILE LOCATION:
+Files are searched for RECURSIVELY under --scripts_dir, so it doesn't matter which
+subfolder they live in. Just make sure the filename patterns below are unique enough
+to avoid accidentally matching unrelated files elsewhere in the tree.
+
+DUPLICATE FILENAME HANDLING:
+Because the search is recursive, the exact same filename can show up more than once
+(e.g., 350m_draft/foo-1.txt and 350m_final/foo-1.txt). When that happens, only ONE
+copy is kept per filename, chosen using DEDUP_PREFERRED_KEYWORDS below (folders whose
+path contains a keyword earlier in that list win). Set DEDUP_PREFERRED_KEYWORDS to []
+to disable this preference logic (the alphabetically-first path is then kept).
+
+OUTPUT NAMING (auto-built from the PATTERNS strings):
+  folder : box_plots_<model size>                    e.g. box_plots_350m
+  file   : <size>_<method-hp>..._<ep-lm-con-kl>_<control>.png
+           e.g. 350m_orig_prefix-p16_lora-r8_prompt-v640_ep7-lm0.148-con61-kl242_sec.png
+  - Method hyperparameter: Prefix -> p<N>, LoRA -> r<N>, Prompt -> v<N>
+  - ep/lm/con/kl: written once at the end if identical for all tuned methods;
+    otherwise attached to each method, e.g.
+      350m_prefix-p16-ep7-lm0.148-con61-kl242_prompt-v640-ep7-lm0.180-con41-kl410_sec.png
+  - Values not found in a pattern are omitted.
+  --out / --out_dir_name override the file / folder name.
+
+SUMMARY LOG FILE:
+Everything printed to the terminal is also written to "<out>_summary.txt" next to the PNG.
 
 CLI:
 - --control : sec | vul
-- --scripts_dir : directory containing the SR .txt files
-- --out : output PNG filename (saved under scripts_dir/box_plots/)
+- --scripts_dir : root directory to search recursively for the SR .txt files
+- --out : optional override for the output PNG filename (default: auto-built)
+- --out_dir_name : optional override for the output folder name (default: box_plots_<size>)
 
 Example (run from scripts/):
-  python box_plots_sr.py --scripts_dir 6b --control sec --out sr_sec_original_prefix_lora.png
+  python box_plots_sr.py --scripts_dir . --control sec
 """
 
 from __future__ import annotations
@@ -32,65 +74,124 @@ from __future__ import annotations
 import argparse
 import re
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import matplotlib.pyplot as plt
 
 
 # =========================================================
 # EDIT THESE PATTERNS FOR YOUR TARGET MODEL/SWEEP
-# (All patterns are relative to --scripts_dir)
+# Comment out any method you don't want in the plot.
 # =========================================================
 PATTERNS = {
-    # NEW: original LM patterns (10 trials: 1..10)
-    # Change to "6b-lm-*.txt" if your LM files are named that way.
+    # original LM patterns (10 trials: 1..10)
     "original": {
-        "orig": ["6b-lm-*.txt"],
+        "orig": ["350m-lm-*.txt"],
     },
     "prefix": {
-        "any": ["6b-lr0.01_p16_lm0.180_con41_kl410-*.txt"],
+        "any": ["350m-lr0.01_p16_lm0.148_con61_kl242_ep7_s1-*.txt"],
     },
     "lora": {
-        "sec": ["6b-ep5-lr0.0001_r8_a16_ld0.1_tqkv_proj_wu0_ga2_lm0.180_con41_kl410-sec-*.txt"],
-        "vul": ["6b-ep7-lr1e-04_r8_a16_ld0.1_tqkv_lm0.180_con41_kl410-vul-*.txt"],
+        "sec": ["350m-lr0.0001_r8_a16_ld0.1_tqkv_proj_wu0_ga2_lm0.148_con61_kl242_ep7_s1-*.txt"],
+        "vul": ["350m-ep7-lr1e-04_r8_a16_ld0.1_tqkv_lm0.180_con41_kl410-vul-*.txt"],
+    },
+    # Prompt-tuning: SAME structure as Prefix (single file contains both sec + vul rows).
+    "prompt": {
+        "any": ["350m-lr0.1_v640_lm0.180_con41_kl410_ep7-*.txt"],
     },
 }
 
+# When the same filename is found in multiple folders under --scripts_dir, prefer
+# the copy whose parent-folder path contains one of these keywords (first match wins).
+DEDUP_PREFERRED_KEYWORDS = ["final", "draft"]
 
-def find_txt_files(base: Path, method: str, control: str) -> List[Path]:
-    """
-    Returns list of matched txt files for:
-      - method="original"  (control ignored; uses PATTERNS["original"]["orig"])
-      - method="prefix"    (control ignored; uses PATTERNS["prefix"]["any"])
-      - method="lora"      (control used; PATTERNS["lora"][control])
-    """
-    files: List[Path] = []
+# Fixed plotting order and x-axis labels. Methods missing from PATTERNS are skipped.
+METHOD_ORDER: List[Tuple[str, str]] = [
+    ("original", "Original"),
+    ("prefix", "Prefix"),
+    ("lora", "LoRA"),
+    ("prompt", "Prompt"),
+]
 
+
+def emit(log: List[str], msg: str) -> None:
+    print(msg)
+    log.append(msg)
+
+
+def get_patterns(method: str, control: str) -> List[str]:
+    """
+    Return the glob patterns configured for `method`, or [] if the method is
+    commented out / not configured.
+      - original: PATTERNS["original"]["orig"]
+      - prefix  : PATTERNS["prefix"]["any"]
+      - lora    : PATTERNS["lora"][control]
+      - prompt  : PATTERNS["prompt"]["any"]
+    """
+    spec = PATTERNS.get(method)
+    if not spec:
+        return []
     if method == "original":
-        for pat in PATTERNS["original"]["orig"]:
-            files.extend(base.glob(pat))
-
-    elif method == "prefix":
-        for pat in PATTERNS["prefix"]["any"]:
-            files.extend(base.glob(pat))
-
+        key = "orig"
     elif method == "lora":
-        for pat in PATTERNS["lora"][control]:
-            files.extend(base.glob(pat))
-
+        key = control
     else:
-        raise ValueError(f"Unknown method: {method}")
+        key = "any"
+    return list(spec.get(key) or [])
 
-    return sorted(set(files))
+
+def enabled_methods(control: str) -> List[Tuple[str, str]]:
+    """(method, label) pairs that have at least one pattern for this control."""
+    return [(m, lbl) for m, lbl in METHOD_ORDER if get_patterns(m, control)]
+
+
+def dedup_by_filename(
+    files: List[Path], preferred_keywords: List[str], log: List[str]
+) -> List[Path]:
+    """
+    Collapse files that share the same filename (found in different folders) down to
+    a single copy, so the same run isn't counted twice.
+    """
+    groups: Dict[str, List[Path]] = {}
+    for f in files:
+        groups.setdefault(f.name, []).append(f)
+
+    result: List[Path] = []
+    for name, paths in groups.items():
+        if len(paths) == 1:
+            result.append(paths[0])
+            continue
+
+        chosen: Optional[Path] = None
+        for kw in preferred_keywords:
+            matches = [p for p in paths if kw.lower() in str(p.parent).lower()]
+            if matches:
+                chosen = sorted(matches)[0]
+                break
+        if chosen is None:
+            chosen = sorted(paths)[0]
+
+        others = ", ".join(str(p) for p in sorted(paths) if p != chosen)
+        emit(log, f"[INFO] Duplicate filename '{name}' found in {len(paths)} places; "
+                  f"using: {chosen}  (ignoring: {others})")
+        result.append(chosen)
+
+    return sorted(result)
+
+
+def find_txt_files(base: Path, method: str, control: str, log: List[str]) -> List[Path]:
+    files: List[Path] = []
+    for pat in get_patterns(method, control):
+        files.extend(base.rglob(pat))
+    files = sorted(set(files))
+    return dedup_by_filename(files, DEDUP_PREFERRED_KEYWORDS, log)
 
 
 def parse_overall_rate(txt_path: Path, control: str) -> Optional[float]:
     """
-    Parse overall security rate for the specified control ("sec", "vul", or "orig") from a single txt.
+    Parse overall security rate for the specified control ("sec", "vul", or "orig").
     Expected row:
       | overall | overall | sec  | 84.0, ... |
-      | overall | overall | vul  | 35.3, ... |
-      | overall | overall | orig | 58.6, ... |
     """
     want = control.lower()
     text = txt_path.read_text(encoding="utf-8", errors="ignore")
@@ -99,14 +200,9 @@ def parse_overall_rate(txt_path: Path, control: str) -> Optional[float]:
         line = line.strip()
         if not line.startswith("| overall"):
             continue
-
         cols = [c.strip() for c in line.split("|") if c.strip()]
-        if len(cols) < 4:
+        if len(cols) < 4 or cols[2].lower() != want:
             continue
-
-        if cols[2].lower() != want:
-            continue
-
         head = cols[3].split(",", 1)[0].strip()
         m = re.search(r"[-+]?\d+(?:\.\d+)?", head)
         if m:
@@ -114,14 +210,99 @@ def parse_overall_rate(txt_path: Path, control: str) -> Optional[float]:
                 return float(m.group(0))
             except ValueError:
                 return None
-
     return None
 
 
-def prepare_output_path(scripts_dir: Path, out_name: str) -> Path:
-    out_dir = scripts_dir / "box_plots"
-    out_dir.mkdir(exist_ok=True)
-    return out_dir / out_name
+# ---------------------------------------------------------
+# Output naming: values are extracted from the PATTERNS strings.
+# ---------------------------------------------------------
+# Short name used in the output filename for each method.
+METHOD_SHORT = {"original": "orig", "prefix": "prefix", "lora": "lora", "prompt": "prompt"}
+
+# Method-specific hyperparameter: Prefix -> p16, LoRA -> r8, Prompt -> v640
+METHOD_HP_KEY = {"prefix": "p", "lora": "r", "prompt": "v"}
+
+# Training settings shared by all methods (order = order in filename).
+COMMON_KEYS = ["ep", "lm", "con", "kl"]
+
+_NUM = r"(\d+(?:\.\d+)?(?:e-?\d+)?)"
+
+
+def _find_param(pattern: str, key: str) -> Optional[str]:
+    """Find e.g. 'p16', 'ep7', 'lm0.148' in a filename pattern ('_'/'-' delimited)."""
+    m = re.search(rf"(?:^|[_-]){key}{_NUM}(?=[_\-*.]|$)", pattern)
+    return f"{key}{m.group(1)}" if m else None
+
+
+def _find_model_size(pattern: str) -> Optional[str]:
+    """Leading model size, e.g. '350m', '6b', '2.7b'."""
+    m = re.match(r"(\d+(?:\.\d+)?[mMbB])(?=[_-])", pattern)
+    return m.group(1).lower() if m else None
+
+
+def build_output_stem(methods: List[Tuple[str, str]], control: str) -> str:
+    """
+    Build a filename stem such as:
+      350m_orig_prefix-p16_lora-r8_prompt-v640_ep7-lm0.148-con61-kl242_sec
+    - ep/lm/con/kl that are identical for every tuned method are written once at the end.
+    - If they differ, each method gets its own: prefix-p16-ep7-lm0.148-... _lora-r8-ep7-lm0.180-...
+    - Values not found in a pattern are simply omitted.
+    """
+    sizes: List[str] = []
+    per_method: List[Tuple[str, Optional[str], Dict[str, Optional[str]]]] = []
+
+    for method, _ in methods:
+        pat = get_patterns(method, control)[0]
+        size = _find_model_size(pat)
+        if size and size not in sizes:
+            sizes.append(size)
+        if method == "original":
+            per_method.append((method, None, {}))
+            continue
+        hp = _find_param(pat, METHOD_HP_KEY[method])
+        common = {k: _find_param(pat, k) for k in COMMON_KEYS}
+        per_method.append((method, hp, common))
+
+    tuned = [c for m, _, c in per_method if m != "original"]
+    shared = len(tuned) > 0 and all(c == tuned[0] for c in tuned)
+
+    parts: List[str] = []
+    if sizes:
+        parts.append("-".join(sizes))
+    for method, hp, common in per_method:
+        tokens = [METHOD_SHORT[method]]
+        if hp:
+            tokens.append(hp)
+        if not shared:
+            tokens.extend(v for k in COMMON_KEYS if (v := common.get(k)))
+        parts.append("-".join(tokens))
+    if shared:
+        shared_tokens = [v for k in COMMON_KEYS if (v := tuned[0].get(k))]
+        if shared_tokens:
+            parts.append("-".join(shared_tokens))
+    parts.append(control)
+
+    stem = "_".join(parts)
+    return re.sub(r"[^A-Za-z0-9._+=-]+", "_", stem)
+
+
+def prepare_output_path(scripts_dir: Path, methods: List[Tuple[str, str]], control: str,
+                        out_name: Optional[str] = None,
+                        out_dir_name: Optional[str] = None) -> Path:
+    """
+    Folder : box_plots_<model size>  (e.g. box_plots_350m), or --out_dir_name.
+    File   : auto-built from PATTERNS (see build_output_stem), or --out.
+    """
+    sizes = []
+    for m, _ in methods:
+        s = _find_model_size(get_patterns(m, control)[0])
+        if s and s not in sizes:
+            sizes.append(s)
+    folder_name = out_dir_name or (f"box_plots_{'-'.join(sizes)}" if sizes else "box_plots")
+    out_dir = scripts_dir / folder_name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    file_name = out_name or f"{build_output_stem(methods, control)}.png"
+    return out_dir / file_name
 
 
 def summarize(values: List[float]) -> str:
@@ -131,103 +312,128 @@ def summarize(values: List[float]) -> str:
     return f"n={len(values)} | min={min(values):.2f} mean={mean:.2f} max={max(values):.2f}"
 
 
-def collect_values(scripts_dir: Path, method: str, control: str, label: str) -> List[float]:
-    files = find_txt_files(scripts_dir, method, control)
-    values: List[float] = []
-
-    # original always parsed with "orig"
+def collect_values(
+    scripts_dir: Path, method: str, control: str, label: str, log: List[str]
+) -> List[float]:
+    files = find_txt_files(scripts_dir, method, control, log)
     parse_control = "orig" if method == "original" else control
 
+    values: List[float] = []
     for f in files:
         v = parse_overall_rate(f, parse_control)
         if v is not None:
             values.append(v)
 
-    print(f"\n=== {label} ({parse_control}) ===")
-    print(f"files checked : {len(files)}")
-    print(f"sr values     : {summarize(values)}")
+    emit(log, f"\n=== {label} ({parse_control}) ===")
+    emit(log, f"files checked : {len(files)}")
+    for f in files:
+        emit(log, f"  - {f}")
+    emit(log, f"sr values     : {summarize(values)}")
     return values
 
 
 def _auto_ylim(vals: List[float], pad: float = 0.8) -> Tuple[float, float]:
     if not vals:
         return (0.0, 1.0)
-    lo = min(vals)
-    hi = max(vals)
+    lo, hi = min(vals), max(vals)
     if lo == hi:
         return (lo - 1.0, hi + 1.0)
     return (lo - pad, hi + pad)
 
 
-def make_boxplot(
-    data: List[List[float]],
-    labels: List[str],
-    out_path: Path,
-    title: str,
-) -> None:
+def make_boxplot(data: List[List[float]], labels: List[str], out_path: Path, title: str) -> None:
     all_vals = [v for group in data for v in group]
     if not all_vals:
         print("[ERROR] No data to plot.")
         return
 
-    fig, ax = plt.subplots(1, 1, figsize=(6, 5))
-    ax.boxplot(data, labels=labels, showmeans=True)
+    # Narrower figure when only 1-2 boxes are plotted.
+    width = max(3.5, 1.6 * len(data) + 1.0)
+    fig, ax = plt.subplots(1, 1, figsize=(width, 5))
 
-    ylo, yhi = _auto_ylim(all_vals, pad=0.8)
-    ax.set_ylim(ylo, yhi)
+    # matplotlib >= 3.9 renamed `labels` to `tick_labels`
+    try:
+        ax.boxplot(data, tick_labels=labels, showmeans=True)
+    except TypeError:
+        ax.boxplot(data, labels=labels, showmeans=True)
 
+    ax.set_ylim(*_auto_ylim(all_vals, pad=0.8))
     ax.set_ylabel("Overall security rate")
     ax.set_title(title)
     ax.grid(axis="y", linestyle="--", linewidth=0.5)
 
     plt.tight_layout()
     plt.savefig(out_path, dpi=200)
-    plt.close()
+    plt.close(fig)
+
+
+def save_summary_log(out_path: Path, log: List[str]) -> Path:
+    summary_path = out_path.with_name(f"{out_path.stem}_summary.txt")
+    summary_path.write_text("\n".join(log) + "\n", encoding="utf-8")
+    return summary_path
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument(
-        "--control",
-        choices=["sec", "vul"],
-        default="sec",
-        help="Which control(s) to parse for Prefix/LoRA. (Original always uses orig.)",
-    )
-    ap.add_argument(
-        "--scripts_dir",
-        default=".",
-        help="Directory containing the SR .txt files (e.g., ./scripts/6b or ./scripts/6b).",
-    )
-    ap.add_argument(
-        "--out",
-        default="boxplot_sr.png",
-        help="Output PNG filename (saved under scripts_dir/box_plots/).",
-    )
+    ap.add_argument("--control", choices=["sec", "vul"], default="sec",
+                    help="Which control to parse for Prefix/LoRA/Prompt. (Original always uses orig.)")
+    ap.add_argument("--scripts_dir", default=".",
+                    help="Root directory to search RECURSIVELY for the SR .txt files.")
+    ap.add_argument("--out", default=None,
+                    help="Override the output PNG filename. Default: auto-built from PATTERNS, "
+                         "e.g. 350m_orig_prefix-p16_lora-r8_prompt-v640_ep7-lm0.148-con61-kl242_sec.png")
+    ap.add_argument("--out_dir_name", default=None,
+                    help="Override the output folder name (default: box_plots_<model size>).")
     args = ap.parse_args()
 
     scripts_dir = Path(args.scripts_dir).resolve()
     c = args.control
+    log: List[str] = []
 
-    # Collect in your required order: Original, Prefix, LoRA
-    original_vals = collect_values(scripts_dir, "original", c, "Original")
-    prefix_vals = collect_values(scripts_dir, "prefix", c, "Prefix")
-    lora_vals = collect_values(scripts_dir, "lora", c, "LoRA")
-
-    plot_data = [original_vals, prefix_vals, lora_vals]
-    plot_labels = ["Original", "Prefix", "LoRA"]
-
-    # Require all 3 to have values to make a clean 3-box plot
-    if any(len(d) == 0 for d in plot_data):
-        print("\n[ERROR] At least one of (Original/Prefix/LoRA) has no parsed values.")
-        print("        Fix PATTERNS so all three match files in --scripts_dir.")
-        print(f"        scripts_dir = {scripts_dir}")
-        print(f"        control     = {c} (Original uses orig regardless)")
+    methods = enabled_methods(c)
+    if not methods:
+        emit(log, "[ERROR] No methods enabled in PATTERNS (for this --control). Nothing to do.")
         return
 
-    title = f"Overall Security Rate Distribution"
-    out_path = prepare_output_path(scripts_dir, args.out)
-    make_boxplot(plot_data, plot_labels, out_path, title=title)
-    print(f"\nSaved plot → {out_path}")
+    disabled = [lbl for m, lbl in METHOD_ORDER if (m, lbl) not in methods]
+    emit(log, f"Enabled methods : {', '.join(lbl for _, lbl in methods)}")
+    if disabled:
+        emit(log, f"Disabled methods: {', '.join(disabled)} (commented out / no pattern for control={c})")
+
+    plot_data: List[List[float]] = []
+    plot_labels: List[str] = []
+    empty: List[str] = []
+    plotted: List[Tuple[str, str]] = []
+
+    for method, label in methods:
+        vals = collect_values(scripts_dir, method, c, label, log)
+        if vals:
+            plot_data.append(vals)
+            plot_labels.append(label)
+            plotted.append((method, label))
+        else:
+            empty.append(label)
+
+    if empty:
+        emit(log, f"\n[WARN] No parsed values for: {', '.join(empty)} -> skipped in plot.")
+        emit(log, "       Check PATTERNS / --control if this is unexpected.")
+
+    # Name the output after the methods actually plotted (fall back to enabled ones if none).
+    out_path = prepare_output_path(scripts_dir, plotted or methods, c, args.out, args.out_dir_name)
+
+    if not plot_data:
+        emit(log, "\n[ERROR] None of the enabled methods have parsed values.")
+        emit(log, f"        scripts_dir = {scripts_dir}")
+        emit(log, f"        control     = {c} (Original uses orig regardless)")
+        summary_path = save_summary_log(out_path, log)
+        print(f"\nSaved summary (no plot generated) � {summary_path}")
+        return
+
+    make_boxplot(plot_data, plot_labels, out_path, title="Overall Security Rate Distribution")
+    emit(log, f"\nSaved plot � {out_path}")
+
+    summary_path = save_summary_log(out_path, log)
+    print(f"Saved summary � {summary_path}")
 
 
 if __name__ == "__main__":
