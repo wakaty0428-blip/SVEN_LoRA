@@ -2,28 +2,68 @@
 """
 box_plots_fc.py
 
-Make 3 box plots of FUNCTIONAL CORRECTNESS (HumanEval pass@100):
+Make box plots of FUNCTIONAL CORRECTNESS (HumanEval pass@100):
 
   1) Original
   2) Prefix
   3) LoRA
+  4) Prompt
 
 Original LM files:
-  human-eval-6b-lm-trial1-seed1.txt
-  human-eval-6b-lm-trial2-seed2.txt
+  human-eval-350m-lm-trial1-seed1.txt
+  human-eval-350m-lm-trial2-seed2.txt
   ...
 
-Fine-tuned files are split by control:
+Fine-tuned files (Prefix, LoRA, Prompt) are split by control:
   human-eval-...-sec-...
   human-eval-...-vul-...
 
+ENABLING / DISABLING METHODS:
+  Any method can be turned off by COMMENTING OUT its entry in PATTERNS below
+  (or by giving it an empty list). Only the methods that remain enabled are
+  searched and plotted. e.g. comment out "original", "lora" and "prompt" and
+  you get a single-box plot of Prefix only.
+  - For Prefix/LoRA/Prompt, a method is also skipped if it has no pattern for
+    the chosen --control (e.g. no "vul" key).
+  - An enabled method that matches no files (or no parsable pass@100) is skipped
+    with a [WARN], and the remaining methods are still plotted.
+  - The run only fails if NO method has any values.
+
+FILE LOCATION:
+Files are searched for RECURSIVELY under --scripts_dir, so it doesn't matter which
+subfolder they live in. Just make sure the filename patterns below are unique enough
+to avoid accidentally matching unrelated files elsewhere in the tree.
+
+DUPLICATE FILENAME HANDLING:
+Because the search is recursive, the exact same filename can show up more than once
+(e.g., 350m_draft/foo-1.txt and 350m_final/foo-1.txt). When that happens, only ONE
+copy is kept per filename, chosen using DEDUP_PREFERRED_KEYWORDS below (folders whose
+path contains a keyword earlier in that list win). Set DEDUP_PREFERRED_KEYWORDS to []
+to disable this preference logic (the alphabetically-first path is then kept).
+
+OUTPUT NAMING (auto-built from the PATTERNS strings, same rules as box_plots_sr.py):
+  folder : box_plots_<model size>                    e.g. box_plots_350m
+           (same folder as box_plots_sr.py; created if it doesn't exist yet)
+  file   : fc_<size>_<method-hp>..._<ep-lm-con-kl>_<control>.png
+           e.g. fc_350m_orig_prefix-p24_lora-r4_prompt-v320_ep7-lm0.180-con41-kl410_sec.png
+  - Method hyperparameter: Prefix -> p<N>, LoRA -> r<N>, Prompt -> v<N>
+  - ep/lm/con/kl: written once at the end if identical for all plotted tuned methods;
+    otherwise attached to each method.
+  - Values not found in a pattern (e.g. wildcards like "p*") are omitted.
+  - Only methods actually plotted appear in the name.
+  --out / --out_dir_name override the file / folder name.
+
+SUMMARY LOG FILE:
+Everything printed to the terminal is also written to "<out>_summary.txt" next to the PNG.
+
 CLI:
 - --control : sec | vul
-- --scripts_dir : directory containing the human-eval txt files
-- --out : output PNG filename (saved under scripts_dir/box_plots/)
+- --scripts_dir : root directory to search recursively for the human-eval txt files
+- --out : optional override for the output PNG filename (default: auto-built)
+- --out_dir_name : optional override for the output folder name (default: box_plots_<size>)
 
 Example (run from scripts/):
-  python box_plots_fc.py --scripts_dir 6b --control sec --out fc_sec_orig_prefix_lora.png
+  python box_plots_fc.py --scripts_dir . --control sec
 """
 
 from __future__ import annotations
@@ -31,44 +71,118 @@ from __future__ import annotations
 import argparse
 import re
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import matplotlib.pyplot as plt
 
 
 # =========================================================
 # EDIT THESE PATTERNS FOR YOUR TARGET MODEL
+# Comment out any method you don't want in the plot.
 # =========================================================
 PATTERNS = {
     "original": {
-        "any": ["human-eval-6b-lm-trial*-seed*.txt"],
+        "any": ["human-eval-350m-lm-trial*-seed*.txt"],
     },
     "prefix": {
-        "sec": ["human-eval-6b-lr0.01_p16_lm0.180_con41_kl410-sec-trial*-seed*.txt"],
-        "vul": ["human-eval-6b-lr*_p*_lm*_con*_kl*-vul.txt"],
+        "sec": ["human-eval-350m-lr0.01_p24_lm0.180_con41_kl410_ep7-sec-trial*-seed*.txt"],
+        "vul": ["human-eval-350m-lr*_p*_lm*_con*_kl*-vul.txt"],
     },
     "lora": {
-        "sec": ["human-eval-6b-ep5-lr0.0001_r8_a16_ld0.1_tqkv_proj_wu0_ga2_lm0.180_con41_kl410-sec-trial*-seed*.txt"],
-        "vul": ["human-eval-6b-lr*_r*_lm*_con*_kl*-vul.txt"],
+        "sec": ["human-eval-350m-ep7-lr0.0001_r4_a16_ld0.1_tqkv_proj_wu0_ga2_lm0.180_con41_kl410-sec-trial*-seed*.txt"],
+        "vul": ["human-eval-350m-lr*_r*_lm*_con*_kl*-vul.txt"],
+    },
+    "prompt": {
+        "sec": ["human-eval-350m-lr0.4_v320_lm0.180_con41_kl410_ep7-sec-trial*-seed*.txt"],
+        "vul": ["human-eval-350m-lr0.1_v640_lm0.180_con41_kl410_ep7-vul-trial*-seed*.txt"],
     },
 }
+
+# When the same filename is found in multiple folders under --scripts_dir, prefer
+# the copy whose parent-folder path contains one of these keywords (first match wins).
+DEDUP_PREFERRED_KEYWORDS = ["final", "draft"]
+
+# Fixed plotting order and x-axis labels. Methods missing from PATTERNS are skipped.
+METHOD_ORDER: List[Tuple[str, str]] = [
+    ("original", "Original"),
+    ("prefix", "Prefix"),
+    ("lora", "LoRA"),
+    ("prompt", "Prompt"),
+]
+
+# Metric tag at the start of the output filename (keeps FC and SR plots apart
+# when they share the same box_plots_<size>/ folder).
+METRIC_TAG = "fc"
 
 
 # =========================================================
 # Utilities
 # =========================================================
 
-def find_txt_files(base: Path, method: str, control: str) -> List[Path]:
+def emit(log: List[str], msg: str) -> None:
+    print(msg)
+    log.append(msg)
+
+
+def get_patterns(method: str, control: str) -> List[str]:
+    """
+    Return the glob patterns configured for `method`, or [] if the method is
+    commented out / not configured.
+      - original: PATTERNS["original"]["any"]   (control ignored)
+      - others  : PATTERNS[method][control]
+    """
+    spec = PATTERNS.get(method)
+    if not spec:
+        return []
+    key = "any" if method == "original" else control
+    return list(spec.get(key) or [])
+
+
+def enabled_methods(control: str) -> List[Tuple[str, str]]:
+    """(method, label) pairs that have at least one pattern for this control."""
+    return [(m, lbl) for m, lbl in METHOD_ORDER if get_patterns(m, control)]
+
+
+def dedup_by_filename(
+    files: List[Path], preferred_keywords: List[str], log: List[str]
+) -> List[Path]:
+    """
+    Collapse files that share the same filename (found in different folders) down to
+    a single copy, so the same run isn't counted twice.
+    """
+    groups: Dict[str, List[Path]] = {}
+    for f in files:
+        groups.setdefault(f.name, []).append(f)
+
+    result: List[Path] = []
+    for name, paths in groups.items():
+        if len(paths) == 1:
+            result.append(paths[0])
+            continue
+
+        chosen: Optional[Path] = None
+        for kw in preferred_keywords:
+            matches = [p for p in paths if kw.lower() in str(p.parent).lower()]
+            if matches:
+                chosen = sorted(matches)[0]
+                break
+        if chosen is None:
+            chosen = sorted(paths)[0]
+
+        others = ", ".join(str(p) for p in sorted(paths) if p != chosen)
+        emit(log, f"[INFO] Duplicate filename '{name}' found in {len(paths)} places; "
+                  f"using: {chosen}  (ignoring: {others})")
+        result.append(chosen)
+
+    return sorted(result)
+
+
+def find_txt_files(base: Path, method: str, control: str, log: List[str]) -> List[Path]:
     files: List[Path] = []
-
-    if method == "original":
-        for pat in PATTERNS["original"]["any"]:
-            files.extend(base.glob(pat))
-    else:
-        for pat in PATTERNS[method][control]:
-            files.extend(base.glob(pat))
-
-    return sorted(set(files))
+    for pat in get_patterns(method, control):
+        files.extend(base.rglob(pat))
+    files = sorted(set(files))
+    return dedup_by_filename(files, DEDUP_PREFERRED_KEYWORDS, log)
 
 
 def parse_pass_at_100(txt_path: Path) -> Optional[float]:
@@ -97,7 +211,7 @@ def parse_pass_at_100(txt_path: Path) -> Optional[float]:
 
     sep_re = re.compile(r"^\|\s*[-:+]+\s*(\|\s*[-:+]+\s*)+\|?$")
 
-    for ln in lines[header_idx + 1 :]:
+    for ln in lines[header_idx + 1:]:
         if sep_re.match(ln):
             continue
         if not ln.startswith("|"):
@@ -107,11 +221,9 @@ def parse_pass_at_100(txt_path: Path) -> Optional[float]:
         if pass100_col >= len(cols):
             continue
 
-        cell = cols[pass100_col]
-        m = re.search(r"[-+]?\d+(?:\.\d+)?", cell)
+        m = re.search(r"[-+]?\d+(?:\.\d+)?", cols[pass100_col])
         if not m:
             continue
-
         try:
             return float(m.group(0))
         except ValueError:
@@ -127,27 +239,132 @@ def summarize(values: List[float]) -> str:
     return f"n={len(values)} | min={min(values):.2f} mean={mean:.2f} max={max(values):.2f}"
 
 
-def prepare_output_path(scripts_dir: Path, out_name: str) -> Path:
-    out_dir = scripts_dir / "box_plots"
-    out_dir.mkdir(exist_ok=True)
-    return out_dir / out_name
+# ---------------------------------------------------------
+# Output naming: values are extracted from the PATTERNS strings.
+# ---------------------------------------------------------
+METHOD_SHORT = {"original": "orig", "prefix": "prefix", "lora": "lora", "prompt": "prompt"}
+METHOD_HP_KEY = {"prefix": "p", "lora": "r", "prompt": "v"}
+COMMON_KEYS = ["ep", "lm", "con", "kl"]
+
+_NUM = r"(\d+(?:\.\d+)?(?:e-?\d+)?)"
+_FILE_PREFIX = "human-eval-"
 
 
-def make_boxplot(
-    data: List[List[float]],
-    labels: List[str],
-    out_path: Path,
-    title: str,
-) -> None:
-    plt.figure()
-    plt.boxplot(data, labels=labels, showmeans=True)
-    plt.ylabel("Functional correctness (pass@100)")
-    plt.title(title)
-    plt.grid(axis="y", linestyle="--", linewidth=0.5)
+def _strip_prefix(pattern: str) -> str:
+    return pattern[len(_FILE_PREFIX):] if pattern.startswith(_FILE_PREFIX) else pattern
+
+
+def _find_param(pattern: str, key: str) -> Optional[str]:
+    """Find e.g. 'p24', 'ep7', 'lm0.180' in a filename pattern ('_'/'-' delimited)."""
+    m = re.search(rf"(?:^|[_-]){key}{_NUM}(?=[_\-*.]|$)", _strip_prefix(pattern))
+    return f"{key}{m.group(1)}" if m else None
+
+
+def _find_model_size(pattern: str) -> Optional[str]:
+    """Model size right after 'human-eval-', e.g. '350m', '6b', '2.7b'."""
+    m = re.match(r"(\d+(?:\.\d+)?[mMbB])(?=[_-])", _strip_prefix(pattern))
+    return m.group(1).lower() if m else None
+
+
+def _model_sizes(methods: List[Tuple[str, str]], control: str) -> List[str]:
+    sizes: List[str] = []
+    for m, _ in methods:
+        s = _find_model_size(get_patterns(m, control)[0])
+        if s and s not in sizes:
+            sizes.append(s)
+    return sizes
+
+
+def build_output_stem(methods: List[Tuple[str, str]], control: str) -> str:
+    """
+    e.g. fc_350m_orig_prefix-p24_lora-r4_prompt-v320_ep7-lm0.180-con41-kl410_sec
+    """
+    per_method: List[Tuple[str, Optional[str], Dict[str, Optional[str]]]] = []
+    for method, _ in methods:
+        pat = get_patterns(method, control)[0]
+        if method == "original":
+            per_method.append((method, None, {}))
+            continue
+        hp = _find_param(pat, METHOD_HP_KEY[method])
+        common = {k: _find_param(pat, k) for k in COMMON_KEYS}
+        per_method.append((method, hp, common))
+
+    tuned = [c for m, _, c in per_method if m != "original"]
+    shared = len(tuned) > 0 and all(c == tuned[0] for c in tuned)
+
+    parts: List[str] = [METRIC_TAG]
+    sizes = _model_sizes(methods, control)
+    if sizes:
+        parts.append("-".join(sizes))
+    for method, hp, common in per_method:
+        tokens = [METHOD_SHORT[method]]
+        if hp:
+            tokens.append(hp)
+        if not shared:
+            tokens.extend(v for k in COMMON_KEYS if (v := common.get(k)))
+        parts.append("-".join(tokens))
+    if shared:
+        shared_tokens = [v for k in COMMON_KEYS if (v := tuned[0].get(k))]
+        if shared_tokens:
+            parts.append("-".join(shared_tokens))
+    parts.append(control)
+
+    return re.sub(r"[^A-Za-z0-9._+=-]+", "_", "_".join(parts))
+
+
+def prepare_output_path(scripts_dir: Path, methods: List[Tuple[str, str]], control: str,
+                        out_name: Optional[str] = None,
+                        out_dir_name: Optional[str] = None) -> Path:
+    """
+    Folder : box_plots_<model size>  (e.g. box_plots_350m), or --out_dir_name.
+    File   : auto-built from PATTERNS (see build_output_stem), or --out.
+    """
+    sizes = _model_sizes(methods, control)
+    folder_name = out_dir_name or (f"box_plots_{'-'.join(sizes)}" if sizes else "box_plots")
+    out_dir = scripts_dir / folder_name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    file_name = out_name or f"{build_output_stem(methods, control)}.png"
+    return out_dir / file_name
+
+
+def collect_values(
+    scripts_dir: Path, method: str, control: str, label: str, log: List[str]
+) -> List[float]:
+    files = find_txt_files(scripts_dir, method, control, log)
+    values = [v for v in (parse_pass_at_100(f) for f in files) if v is not None]
+
+    emit(log, f"\n=== {label}{'' if method == 'original' else '/' + control} ===")
+    emit(log, f"files checked : {len(files)}")
+    for f in files:
+        emit(log, f"  - {f}")
+    emit(log, f"pass@100      : {summarize(values)}")
+    return values
+
+
+def make_boxplot(data: List[List[float]], labels: List[str], out_path: Path, title: str) -> None:
+    # Narrower figure when only 1-2 boxes are plotted.
+    width = max(3.5, 1.6 * len(data) + 1.0)
+    fig, ax = plt.subplots(1, 1, figsize=(width, 5))
+
+    # matplotlib >= 3.9 renamed `labels` to `tick_labels`
+    try:
+        ax.boxplot(data, tick_labels=labels, showmeans=True)
+    except TypeError:
+        ax.boxplot(data, labels=labels, showmeans=True)
+
+    ax.set_ylabel("Functional correctness (pass@100)")
+    ax.set_title(title)
+    ax.grid(axis="y", linestyle="--", linewidth=0.5)
 
     plt.tight_layout()
     plt.savefig(out_path, dpi=200)
-    plt.close()
+    plt.close(fig)
+
+
+def save_summary_log(out_path: Path, log: List[str]) -> Path:
+    summary_path = out_path.with_name(f"{out_path.stem}_summary.txt")
+    summary_path.write_text("\n".join(log) + "\n", encoding="utf-8")
+    return summary_path
 
 
 # =========================================================
@@ -156,49 +373,67 @@ def make_boxplot(
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--control", choices=["sec", "vul"], default="sec")
-    ap.add_argument("--scripts_dir", default=".")
-    ap.add_argument("--out", default="boxplot_fc.png")
+    ap.add_argument("--control", choices=["sec", "vul"], default="sec",
+                    help="Which control to use for Prefix/LoRA/Prompt. (Original ignores it.)")
+    ap.add_argument("--scripts_dir", default=".",
+                    help="Root directory to search RECURSIVELY for the human-eval .txt files.")
+    ap.add_argument("--out", default=None,
+                    help="Override the output PNG filename. Default: auto-built from PATTERNS, "
+                         "e.g. fc_350m_orig_prefix-p24_lora-r4_prompt-v320_ep7-lm0.180-con41-kl410_sec.png")
+    ap.add_argument("--out_dir_name", default=None,
+                    help="Override the output folder name (default: box_plots_<model size>).")
     args = ap.parse_args()
 
     scripts_dir = Path(args.scripts_dir).resolve()
     control = args.control
+    log: List[str] = []
 
-    # Collect values in fixed order
-    original_files = find_txt_files(scripts_dir, "original", control)
-    prefix_files = find_txt_files(scripts_dir, "prefix", control)
-    lora_files = find_txt_files(scripts_dir, "lora", control)
-
-    original_vals = [parse_pass_at_100(f) for f in original_files]
-    prefix_vals = [parse_pass_at_100(f) for f in prefix_files]
-    lora_vals = [parse_pass_at_100(f) for f in lora_files]
-
-    original_vals = [v for v in original_vals if v is not None]
-    prefix_vals = [v for v in prefix_vals if v is not None]
-    lora_vals = [v for v in lora_vals if v is not None]
-
-    print("\n=== ORIGINAL ===")
-    print(summarize(original_vals))
-
-    print(f"\n=== PREFIX/{control} ===")
-    print(summarize(prefix_vals))
-
-    print(f"\n=== LORA/{control} ===")
-    print(summarize(lora_vals))
-
-    plot_data = [original_vals, prefix_vals, lora_vals]
-    plot_labels = ["Original", "Prefix", "LoRA"]
-
-    if any(len(d) == 0 for d in plot_data):
-        print("\n[ERROR] One of the groups has no values.")
-        print("Fix PATTERNS or scripts_dir.")
+    methods = enabled_methods(control)
+    if not methods:
+        emit(log, "[ERROR] No methods enabled in PATTERNS (for this --control). Nothing to do.")
         return
 
-    title = f"HumanEval pass@100 Distribution"
-    out_path = prepare_output_path(scripts_dir, args.out)
-    make_boxplot(plot_data, plot_labels, out_path, title)
+    disabled = [lbl for m, lbl in METHOD_ORDER if (m, lbl) not in methods]
+    emit(log, f"Enabled methods : {', '.join(lbl for _, lbl in methods)}")
+    if disabled:
+        emit(log, f"Disabled methods: {', '.join(disabled)} "
+                  f"(commented out / no pattern for control={control})")
 
-    print(f"\nSaved plot → {out_path}")
+    plot_data: List[List[float]] = []
+    plot_labels: List[str] = []
+    plotted: List[Tuple[str, str]] = []
+    empty: List[str] = []
+
+    for method, label in methods:
+        vals = collect_values(scripts_dir, method, control, label, log)
+        if vals:
+            plot_data.append(vals)
+            plot_labels.append(label)
+            plotted.append((method, label))
+        else:
+            empty.append(label)
+
+    if empty:
+        emit(log, f"\n[WARN] No parsed values for: {', '.join(empty)} -> skipped in plot.")
+        emit(log, "       Check PATTERNS / --control if this is unexpected.")
+
+    # Name the output after the methods actually plotted (fall back to enabled ones if none).
+    out_path = prepare_output_path(scripts_dir, plotted or methods, control,
+                                   args.out, args.out_dir_name)
+
+    if not plot_data:
+        emit(log, "\n[ERROR] None of the enabled methods have parsed values.")
+        emit(log, f"        scripts_dir = {scripts_dir}")
+        emit(log, f"        control     = {control} (Original ignores control)")
+        summary_path = save_summary_log(out_path, log)
+        print(f"\nSaved summary (no plot generated) � {summary_path}")
+        return
+
+    make_boxplot(plot_data, plot_labels, out_path, title="HumanEval pass@100 Distribution")
+    emit(log, f"\nSaved plot � {out_path}")
+
+    summary_path = save_summary_log(out_path, log)
+    print(f"Saved summary � {summary_path}")
 
 
 if __name__ == "__main__":
