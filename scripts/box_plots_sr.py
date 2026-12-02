@@ -62,6 +62,11 @@ OUTPUT NAMING (auto-built from the PATTERNS strings):
   - Values not found in a pattern are omitted.
   --out overrides the PNG file name; --out_dir sets where the <config>/ folder is created.
 
+Y-AXIS RANGE:
+  Fixed to YLIM = (52.5, 85.0) for easy comparison across plots.
+  Set YLIM = None to use automatic scaling. Values outside the range are reported
+  with a [WARN] (they would be cut off in the plot).
+
 SUMMARY LOG FILE:
 Everything printed to the terminal is also written to "<out>_summary.txt" next to the PNG.
 
@@ -99,15 +104,15 @@ PATTERNS = {
         "orig": ["350m-lm-*.txt"],
     },
     "prefix": {
-        "any": ["350m-lr0.01_p16_lm0.148_con61_kl242_ep7_s1-*.txt"],
+        "any": ["350m-prefix-single-ep7-p16-*.txt"],
     },
     "lora": {
-        "sec": ["350m-lr0.0001_r8_a16_ld0.1_tqkv_proj_wu0_ga2_lm0.148_con61_kl242_ep7_s1-*.txt"],
+        "sec": ["350m-lora-single-ep7-r8-a16-sec-*.txt"],
         "vul": ["350m-ep7-lr1e-04_r8_a16_ld0.1_tqkv_lm0.180_con41_kl410-vul-*.txt"],
     },
     # Prompt-tuning: SAME structure as Prefix (single file contains both sec + vul rows).
     "prompt": {
-        "any": ["350m-lr0.4_v640_lm0.148_con61_kl242_ep7_s1-*.txt"],
+        "any": ["350m-prompt-single-ep7-v640-*.txt"],
     },
 }
 
@@ -125,6 +130,10 @@ SKIP_DIR_NAMES = {
     "venv", "env", "anaconda3", "miniconda3", "miniforge3", "mambaforge",
     "wandb", "proc", "sys", "dev",
 }
+
+# Fixed y-axis range so plots from different runs are visually comparable.
+# Set to None to go back to automatic scaling.
+YLIM: Optional[Tuple[float, float]] = (52.5, 90.0)
 
 # Fixed plotting order and x-axis labels. Methods missing from PATTERNS are skipped.
 METHOD_ORDER: List[Tuple[str, str]] = [
@@ -409,7 +418,10 @@ def make_boxplot(data: List[List[float]], labels: List[str], out_path: Path, tit
     except TypeError:
         ax.boxplot(data, labels=labels, showmeans=True)
 
-    ax.set_ylim(*_auto_ylim(all_vals, pad=0.8))
+    if YLIM is not None:
+        ax.set_ylim(*YLIM)
+    else:
+        ax.set_ylim(*_auto_ylim(all_vals, pad=0.8))
     ax.set_ylabel("Overall security rate")
     ax.set_title(title)
     ax.grid(axis="y", linestyle="--", linewidth=0.5)
@@ -481,14 +493,23 @@ def main():
         emit(log, f"        search_dirs = {', '.join(str(d) for d in search_dirs)}")
         emit(log, f"        control     = {c} (Original uses orig regardless)")
         summary_path = save_summary_log(out_path, log)
-        print(f"\nSaved summary (no plot generated) � {summary_path}")
+        print(f"\nSaved summary (no plot generated) -> {summary_path}")
         return
 
+    if YLIM is not None:
+        lo, hi = YLIM
+        for lbl, vals in zip(plot_labels, plot_data):
+            out_of_range = [v for v in vals if v < lo or v > hi]
+            if out_of_range:
+                emit(log, f"[WARN] {lbl}: {len(out_of_range)} value(s) outside fixed YLIM "
+                          f"{lo}-{hi} (not visible in plot): "
+                          f"{', '.join(f'{v:.2f}' for v in sorted(out_of_range))}")
+
     make_boxplot(plot_data, plot_labels, out_path, title="Overall Security Rate Distribution")
-    emit(log, f"\nSaved plot � {out_path}")
+    emit(log, f"\nSaved plot -> {out_path}")
 
     summary_path = save_summary_log(out_path, log)
-    print(f"Saved summary � {summary_path}")
+    print(f"Saved summary -> {summary_path}")
 
 
 if __name__ == "__main__":
