@@ -29,6 +29,39 @@
 #   training runs and finished evaluations (existing TXT files) are skipped.
 #
 # ==============================================================
+# Experiment folders (results are never overwritten)
+# ==============================================================
+#   Every experiment gets its own numbered folder:
+#       ../pipeline_results/prefix_1/, prefix_2/, ...   (optional: prefix_3_eps1 with --tag)
+#   The folder contains experiment_config.json = snapshot of ALL settings
+#   of this script (EPSILON, epochs, seeds, trials, eval settings, ...).
+#
+#   Which folder is used:
+#     --exp N            use folder number N (resume it, or create it)
+#     --new              always create a new folder (next number)
+#     (nothing)          --stage all / 1 : resume the latest folder if it has
+#                          the SAME settings and is not finished yet,
+#                          otherwise create a new folder
+#                        --stage 2 / 3 / --report : the latest folder
+#   If the settings in the script differ from experiment_config.json of an
+#   existing folder, the script stops (so results with different settings
+#   are never mixed). Start a new folder instead (run without --exp).
+#
+#   Evaluation TXT files are reused: if a TXT with the same name exists in
+#   another prefix_* folder whose evaluation settings (temperature, number of
+#   samples, ...) are identical, it is COPIED instead of evaluating again.
+#   Trained models in ../trained/ are shared as before (the run name
+#   contains all training settings).
+#   --reuse_legacy also copies TXT files from the old folder
+#   ../pipeline_results/prefix/ (no settings file there: use only if its
+#   evaluation settings were the same).
+#
+#   Example: change only EPSILON and select again
+#       python new_experiment_process_prefix.py --tag eps1
+#     -> new folder prefix_N_eps1; training and evaluations are reused,
+#        only screening/selection are redone (+ Stage 3 for new finalists).
+#
+# ==============================================================
 # How the loss weights are represented (they always sum to 1)
 # ==============================================================
 #   Value passed to train.py  ->  actual weight
@@ -141,8 +174,9 @@
 #       BASELINE_FUNCTIONAL is None (it is then needed as the anchor).
 #
 # ==============================================================
-# Outputs (in ../pipeline_results/prefix/)
+# Outputs (in ../pipeline_results/prefix_<N>/, see 'Experiment folders')
 # ==============================================================
+#   experiment_config.json        : all settings of this experiment
 #   stage1_screening.json / .txt  : weights, unweighted val losses, screening
 #   stage2_selection.json / .txt  : light-evaluation results, finalists
 #   stage3_final.json     / .txt  : full results and the chosen weights
@@ -212,6 +246,9 @@ def method_train_args():
 def method_run_tag():
     """Method-specific part of the run name."""
     return f"lr{LEARNING_RATE}_p{N_PREFIX_TOKEN}"
+def method_eval_config():
+    """Method-specific settings that change the evaluation results."""
+    return {}
 # <<< METHOD-SPECIFIC END =====================================
 
 
@@ -276,7 +313,7 @@ FINAL_EVAL_TRIALS = 10                 # Stage 3 (full evaluation)
 # with the same HumanEval settings. None -> the SVEN reference run is used as
 # the anchor.
 BASELINE_FUNCTIONAL = 14.97
-EPSILON = 2.0                          # allowed drop of pass@FUNC_K (points)
+EPSILON = 1.0                          # allowed drop of pass@FUNC_K (points)
 TOP_K = 2                              # finalists for Stage 3
 INCLUDE_REFERENCE_IN_FINAL = False     # forced to True if BASELINE_FUNCTIONAL is None
 
@@ -319,11 +356,207 @@ if HE_NUM_SAMPLES % HE_NUM_SAMPLES_PER_GEN != 0:
 # ==============================================================
 TRAINED_ROOT = Path("../trained")
 EXPERIMENTS_ROOT = Path("../experiments")
-RESULTS_ROOT = Path("../pipeline_results") / METHOD
-SEC_TXT_DIR = RESULTS_ROOT / "sec_eval_txt"
-FUNC_TXT_DIR = RESULTS_ROOT / "human_eval_txt"
+PIPELINE_ROOT = Path("../pipeline_results")
+LEGACY_RESULTS_ROOT = PIPELINE_ROOT / METHOD      # old, unnumbered folder
+
+# Set by set_results_root() in main(): ../pipeline_results/<METHOD>_<N>[_tag]
+RESULTS_ROOT = None
+SEC_TXT_DIR = None
+FUNC_TXT_DIR = None
+REPORT_PATH = None
+
+CONFIG_FILE = "experiment_config.json"
+REUSE_EVAL_TXT = True     # copy identical evaluation TXTs from other experiments
+REUSE_LEGACY = False      # set by --reuse_legacy
 
 DRY_RUN = False   # set by --dry_run
+
+
+def set_results_root(path):
+    global RESULTS_ROOT, SEC_TXT_DIR, FUNC_TXT_DIR, REPORT_PATH
+    RESULTS_ROOT = Path(path)
+    SEC_TXT_DIR = RESULTS_ROOT / "sec_eval_txt"
+    FUNC_TXT_DIR = RESULTS_ROOT / "human_eval_txt"
+    REPORT_PATH = RESULTS_ROOT / "summary_report.txt"
+
+
+# ==============================================================
+# Experiment folders and settings snapshot
+# ==============================================================
+def _norm(x):
+    """Same representation as after saving to JSON (tuples -> lists)."""
+    return json.loads(json.dumps(x))
+
+
+def eval_config():
+    """Settings that decide the content of one evaluation TXT file."""
+    cfg = {"pretrain": PRETRAIN, "model_type": MODEL_TYPE,
+           "eval_model_subdir": EVAL_MODEL_SUBDIR, "sec_temp": SEC_TEMP,
+           "he_max_gen_len": HE_MAX_GEN_LEN, "he_num_samples": HE_NUM_SAMPLES,
+           "he_num_samples_per_gen": HE_NUM_SAMPLES_PER_GEN, "he_control": HE_CONTROL}
+    cfg.update(method_eval_config())
+    return _norm(cfg)
+
+
+def experiment_config():
+    """All settings that define one experiment (saved in experiment_config.json)."""
+    return _norm({
+        "method": METHOD, "fixed_hparams": method_run_tag(),
+        "sven_ratio": SVEN_RATIO, "con_multipliers": CON_MULTIPLIERS,
+        "kl_multipliers": KL_MULTIPLIERS, "reference_multipliers": REFERENCE_MULTIPLIERS,
+        "include_previous_setting": INCLUDE_PREVIOUS_SETTING,
+        "previous_weights": PREVIOUS_WEIGHTS,
+        "final_weights_override": FINAL_WEIGHTS_OVERRIDE,
+        "screen_epochs": SCREEN_EPOCHS, "final_epochs": FINAL_EPOCHS,
+        "screen_train_seed": SCREEN_TRAIN_SEED, "final_train_seeds": FINAL_TRAIN_SEEDS,
+        "screen_by_loss": SCREEN_BY_LOSS,
+        "logged_losses_are_weighted": LOGGED_LOSSES_ARE_WEIGHTED,
+        "loss_tolerance": LOSS_TOLERANCE,
+        "min_keep_after_screen": MIN_KEEP_AFTER_SCREEN,
+        "max_keep_after_screen": MAX_KEEP_AFTER_SCREEN,
+        "func_k": FUNC_K, "sec_control": SEC_CONTROL,
+        "screen_eval_trials": SCREEN_EVAL_TRIALS, "final_eval_trials": FINAL_EVAL_TRIALS,
+        "baseline_functional": BASELINE_FUNCTIONAL, "epsilon": EPSILON, "top_k": TOP_K,
+        "include_reference_in_final": INCLUDE_REFERENCE_IN_FINAL,
+        "eval": eval_config(),
+    })
+
+
+EXP_DIR_RE = re.compile(rf"^{re.escape(METHOD)}_(\d+)(?:_.+)?$")
+
+
+def existing_experiments():
+    """[(number, path), ...] of ../pipeline_results/<METHOD>_<N>[_tag], sorted."""
+    if not PIPELINE_ROOT.exists():
+        return []
+    out = []
+    for p in PIPELINE_ROOT.iterdir():
+        m = EXP_DIR_RE.match(p.name)
+        if p.is_dir() and m:
+            out.append((int(m.group(1)), p))
+    return sorted(out)
+
+
+def read_saved_config(path):
+    f = Path(path) / CONFIG_FILE
+    if not f.is_file():
+        return None
+    try:
+        return load_json(f).get("settings")
+    except (OSError, ValueError):
+        return None
+
+
+def write_config(path):
+    import datetime
+    save_json(Path(path) / CONFIG_FILE,
+              {"created": datetime.datetime.now().isoformat(timespec="seconds"),
+               "script": Path(__file__).name, "settings": experiment_config()})
+
+
+def config_diff(saved, current, prefix=""):
+    """List of 'key: saved -> current' for all differing settings."""
+    diffs = []
+    for k in sorted(set(saved) | set(current)):
+        a, b = saved.get(k, "<missing>"), current.get(k, "<missing>")
+        if isinstance(a, dict) and isinstance(b, dict):
+            diffs += config_diff(a, b, prefix + k + ".")
+        elif a != b:
+            diffs.append(f"{prefix}{k}: {a} -> {b}")
+    return diffs
+
+
+def _new_dir_name(number, tag):
+    tag = re.sub(r"[^A-Za-z0-9.+-]+", "-", tag).strip("-") if tag else ""
+    return f"{METHOD}_{number}" + (f"_{tag}" if tag else "")
+
+
+def select_experiment_dir(exp, stage, force_new, tag):
+    """
+    Decide which ../pipeline_results/<METHOD>_<N> folder this run uses.
+    stage: "all", "1", "2", "3" or "report". Returns the folder path.
+    """
+    current = experiment_config()
+    exps = existing_experiments()
+    next_no = (exps[-1][0] + 1) if exps else 1
+
+    if exp is not None and force_new:
+        raise SystemExit("--exp and --new cannot be used together.")
+    if exp is not None:
+        found = [p for n, p in exps if n == exp]
+        if len(found) > 1:
+            raise SystemExit(f"several folders with number {exp}: "
+                             + ", ".join(p.name for p in found))
+        path, is_new = (found[0], False) if found else (PIPELINE_ROOT / _new_dir_name(exp, tag), True)
+    elif force_new:
+        path, is_new = PIPELINE_ROOT / _new_dir_name(next_no, tag), True
+    elif stage in ("2", "3", "report"):
+        if not exps:
+            raise SystemExit(f"No experiment folder {METHOD}_* in {PIPELINE_ROOT}. "
+                             "Run Stage 1 first (or give --exp N).")
+        path, is_new = exps[-1][1], False
+        print(f"[EXP] using the latest experiment folder: {path}")
+    else:  # "all" or "1" without --exp
+        latest = exps[-1][1] if exps else None
+        if (latest is not None and read_saved_config(latest) == current
+                and not (latest / "stage3_final.json").exists()):
+            path, is_new = latest, False
+            print(f"[EXP] resuming unfinished experiment with the same settings: {path}")
+        else:
+            path, is_new = PIPELINE_ROOT / _new_dir_name(next_no, tag), True
+
+    if is_new:
+        print(f"[EXP] new experiment folder: {path}")
+        if not DRY_RUN:
+            path.mkdir(parents=True, exist_ok=True)
+            write_config(path)
+    else:
+        if tag:
+            print(f"[EXP] note: --tag is only used for NEW folders (ignored for {path.name}).")
+        saved = read_saved_config(path)
+        if saved is None:
+            print(f"[EXP] {path.name} has no {CONFIG_FILE}; writing the current settings.")
+            if not DRY_RUN:
+                write_config(path)
+        elif saved != current:
+            diffs = config_diff(saved, current)
+            msg = (f"Settings in the script differ from {path / CONFIG_FILE}:\n  "
+                   + "\n  ".join(diffs))
+            if stage == "report":
+                print("[WARN] " + msg + "\n  (the report shows the CURRENT script settings "
+                      "in section [0])")
+            else:
+                raise SystemExit(
+                    "[STOP] " + msg + "\n\nResults of different settings are not mixed. "
+                    "Start a new experiment folder instead:\n"
+                    f"  python {Path(__file__).name} --new        (or run without --exp)\n"
+                    "or change the settings back to the saved ones.")
+    set_results_root(path)
+    return path
+
+
+def reuse_eval_txt(subdir, dest):
+    """
+    Copy dest.name from another experiment of this method (same evaluation
+    settings) to dest. Returns True if a file was copied.
+    """
+    if not REUSE_EVAL_TXT or DRY_RUN:
+        return False
+    mine = eval_config()
+    sources = [p for _, p in reversed(existing_experiments())
+               if read_saved_config(p) and read_saved_config(p).get("eval") == mine]
+    if REUSE_LEGACY and LEGACY_RESULTS_ROOT.is_dir():
+        sources.append(LEGACY_RESULTS_ROOT)
+    for d in sources:
+        if d.resolve() == RESULTS_ROOT.resolve():
+            continue
+        src = d / subdir / dest.name
+        if src.is_file() and src.stat().st_size > 0:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+            print(f"[REUSE] {dest.name}  (copied from {d.name})")
+            return True
+    return False
 
 
 # ==============================================================
@@ -688,6 +921,8 @@ def eval_security(run_name, trial):
     if txt.exists() and txt.stat().st_size > 0:
         print(f"[SKIP] security TXT exists: {txt.name}")
         return txt
+    if reuse_eval_txt("sec_eval_txt", txt):
+        return txt
 
     model_dir = TRAINED_ROOT / run_name / EVAL_MODEL_SUBDIR
     if not DRY_RUN and not model_dir.exists():
@@ -719,6 +954,8 @@ def eval_functional(run_name, trial):
     txt = FUNC_TXT_DIR / f"human-eval-{out_name}.txt"
     if txt.exists() and txt.stat().st_size > 0:
         print(f"[SKIP] HumanEval TXT exists: {txt.name}")
+        return txt
+    if reuse_eval_txt("human_eval_txt", txt):
         return txt
 
     model_dir = TRAINED_ROOT / run_name / EVAL_MODEL_SUBDIR
@@ -998,7 +1235,7 @@ def stage3(finalists, ref):
 # ==============================================================
 # Summary report (whole process, Stage 1 -> Stage 3)
 # ==============================================================
-REPORT_PATH = RESULTS_ROOT / "summary_report.txt"
+# REPORT_PATH is set by set_results_root()
 
 
 def _ratio_str(c):
@@ -1048,6 +1285,7 @@ def write_summary_report():
 
     # ---------------- [0] settings ----------------
     L += ["[0] SETTINGS", "-" * W,
+          f"  experiment folder     : {RESULTS_ROOT}",
           f"  base model            : {PRETRAIN}",
           f"  fixed hyperparameters : {method_run_tag()}",
           f"  center ratio          : SVEN paper, LM : con : KL = "
@@ -1236,7 +1474,7 @@ def check_parse(paths, kind):
 
 
 def main():
-    global DRY_RUN
+    global DRY_RUN, REUSE_LEGACY
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", choices=["all", "1", "2", "3"], default="all")
     ap.add_argument("--dry_run", action="store_true")
@@ -1244,11 +1482,16 @@ def main():
     ap.add_argument("--check_parse_func", nargs="+", metavar="TXT")
     ap.add_argument("--report", action="store_true",
                     help="only (re)write summary_report.txt from the stage*.json files")
+    ap.add_argument("--exp", type=int, metavar="N",
+                    help=f"use experiment folder ../pipeline_results/{METHOD}_N")
+    ap.add_argument("--new", action="store_true",
+                    help="always start a new experiment folder")
+    ap.add_argument("--tag", default="",
+                    help=f"suffix for a NEW folder name, e.g. eps1 -> {METHOD}_3_eps1")
+    ap.add_argument("--reuse_legacy", action="store_true",
+                    help=f"also reuse evaluation TXTs from the old folder "
+                         f"../pipeline_results/{METHOD}/")
     args = ap.parse_args()
-
-    if args.report:
-        write_summary_report()
-        return
 
     if args.check_parse_sec or args.check_parse_func:
         check_parse(args.check_parse_sec or [], "sec")
@@ -1256,6 +1499,13 @@ def main():
         return
 
     DRY_RUN = args.dry_run
+    REUSE_LEGACY = args.reuse_legacy
+    select_experiment_dir(args.exp, "report" if args.report else args.stage,
+                          args.new, args.tag)
+
+    if args.report:
+        write_summary_report()
+        return
     if CUDA_VISIBLE_DEVICES is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = CUDA_VISIBLE_DEVICES
 
